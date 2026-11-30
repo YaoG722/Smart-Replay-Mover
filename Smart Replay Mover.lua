@@ -32,6 +32,7 @@ local GITHUB_RELEASES_URL = "https://github.com/SlonickLab/Smart-Replay-Mover/re
 -- Plagiarism or removal of this notice violates the license terms.
 --
 -- ============================================================================
+-- Local modification: optional game capture connection/loss notifications (2026-12-01).
 -- CHANGELOG v2.21.1:
 --   - FIX: Game Capture in "Capture any fullscreen application" mode lost the game while
 --         OBS, Discord or another ignored program had focus, so clips went to the fallback
@@ -456,6 +457,9 @@ local CONFIG = {
     title_for_unknown = false,
     -- Popups when the replay buffer or a recording starts or stops
     status_notifications = false,
+    capture_active_notifications = false,
+    capture_lost_notifications = false,
+    capture_loss_delay = 1.0,
     -- Replay Buffer Pro compatibility
     rbp_mode = "auto",
     strip_trimmed_suffix = true,
@@ -3500,6 +3504,7 @@ local WIN = {
     COLOR_BG = 0x00252525,
     COLOR_TEXT = 0x00FFFFFF,
     COLOR_ACCENT = 0x0000D4AA,
+    COLOR_WARNING = 0x0046AAEF, -- Orange (#EFAA46), Win32 COLORREF
 
     -- Conversion buffers / misc
     MAX_WIDE_BUFFER = 4096,
@@ -3723,7 +3728,7 @@ local function draw_notification_to_hdc(hdc, hwnd)
         gdi32.DeleteObject(bg_brush)
     end
 
-    local accent_brush = gdi32.CreateSolidBrush(WIN.COLOR_ACCENT)
+    local accent_brush = gdi32.CreateSolidBrush(STATE.notification_accent or WIN.COLOR_ACCENT)
     if accent_brush ~= nil then
         local accent_rect = ffi.new("RECT", {0, 0, 4, rect.bottom})
         user32.FillRect(hdc, accent_rect, accent_brush)
@@ -3994,7 +3999,7 @@ local function get_notification_position(scale_factor)
 end
 
 -- Show notification popup
-local function show_notification(title, message)
+local function show_notification(title, message, accent, capture_source)
     -- Respect the "Show visual popup" toggle. Gates BOTH the Win32 popup and the
     -- Linux notify-send path below. Sound is gated separately by CONFIG.play_sound.
     if not CONFIG.show_notifications then return end
@@ -4023,6 +4028,8 @@ local function show_notification(title, message)
     -- STABILITY FIX: Instead of always destroying the window, we reuse it.
     -- This avoids the risky DestroyWindow/CreateWindow cycle during stress periods.
     STATE.notification_title = title or "Notification"
+    STATE.notification_accent = accent
+    STATE.notification_capture_source = capture_source
     STATE.notification_message = message or ""
     STATE.notification_end_time = os.time() + math.ceil(CONFIG.notification_duration)
     STATE.notification_alpha = 0
@@ -4211,8 +4218,9 @@ local notification_queue = {}
 
 -- Thread-safe: safe to call from hotkey thread, UI thread, or graphics thread.
 -- Does NO Win32/GDI work — only inserts into a Lua table.
-local function notify(title, message)
-    table.insert(notification_queue, { title = title, message = message })
+local function notify(title, message, accent, capture_source)
+    table.insert(notification_queue, { title = title, message = message,
+                                      accent = accent, capture_source = capture_source })
 end
 
 -- seq is the save's number from STATE.save_seq; a later save always wins, whichever file
@@ -4304,7 +4312,20 @@ local function process_notification_queue()
     end
     if #notification_queue == 0 then return end
 
-    local notif = table.remove(notification_queue, 1)
+    -- Capture notices share the popup, but must not jump ahead of a queued save/status notice.
+    local index = 1
+    if notification_queue[1].capture_source then
+        for i = 2, #notification_queue do
+            if not notification_queue[i].capture_source then index = i; break end
+        end
+        if index == 1 and CONFIG.show_notifications and VISUAL_NOTIFICATIONS_SUPPORTED
+           and STATE.notification_hwnd ~= nil and STATE.notification_fade_state ~= "none"
+           and STATE.notification_capture_source ~= notification_queue[1].capture_source
+           and os.time() <= STATE.notification_end_time + 1 then
+            return
+        end
+    end
+    local notif = table.remove(notification_queue, index)
 
     if CONFIG.single_notification then
         -- Single-notification mode: a replay save shows only "Saving...".
@@ -4312,9 +4333,10 @@ local function process_notification_queue()
         if notif.title == "Clip Saved" or notif.title == "Move Failed" then
             return
         end
-    elseif notif.title == "Saving..." and #notification_queue > 0 then
+    elseif notif.title == "Saving..." and notification_queue[index]
+           and not notification_queue[index].capture_source then
         -- Fast systems (NVMe/SSD): skip "Saving..." when the result is already queued.
-        notif = table.remove(notification_queue, 1)
+        notif = table.remove(notification_queue, index)
     end
 
     -- Sound plays once per replay: on "Saving...", or on the result when there was no
@@ -4328,7 +4350,7 @@ local function process_notification_queue()
         STATE.replay_beeped = false
     end
     if play_sound then play_notification_sound() end
-    show_notification(notif.title, notif.message)
+    show_notification(notif.title, notif.message, notif.accent, notif.capture_source)
 end
 
 -- Cleanup notification resources
@@ -5208,6 +5230,143 @@ local function now_ms()
         return obs.os_gettime_ns() / 1000000
     end
     return os.time() * 1000
+end
+
+
+-- ============================================================================
+-- GAME CAPTURE NOTIFICATIONS (OBS 30+)
+-- ============================================================================
+-- Query only active Game Capture sources; a successful procedure call is not
+-- itself proof of a hook. No game/foreground scan, texture read or buffer control.
+local CAPTURE_NOTICE = { sources = {}, loaded = false, running = false, suspended = false }
+
+function CAPTURE_NOTICE.clear_pending(key)
+    for i = #notification_queue, 1, -1 do
+        local source = notification_queue[i].capture_source
+        if source and (not key or source == key) then table.remove(notification_queue, i) end
+    end
+end
+
+function CAPTURE_NOTICE.reset()
+    CAPTURE_NOTICE.sources = {}
+    CAPTURE_NOTICE.clear_pending()
+end
+
+-- A nil result means that the procedure is unavailable or failed, not that
+-- capture was lost. Always release calldata even when a binding throws.
+function CAPTURE_NOTICE.query(source)
+    local handler = obs.obs_source_get_proc_handler(source)
+    if not handler then return nil end
+    local cd = obs.calldata_create()
+    if not cd then return nil end
+    local ok, hooked, executable, title = pcall(function()
+        if not obs.proc_handler_call(handler, "get_hooked", cd) then return nil end
+        local active = obs.calldata_bool(cd, "hooked")
+        if active ~= true then return false end
+        return obs.obs_source_get_width(source) > 0 and obs.obs_source_get_height(source) > 0,
+               obs.calldata_string(cd, "executable"), obs.calldata_string(cd, "title")
+    end)
+    obs.calldata_destroy(cd)
+    if ok then return hooked, executable, title end
+    return nil
+end
+
+function CAPTURE_NOTICE.label(executable, title, source_name)
+    local name = executable and executable:lower() ~= "unknown"
+                 and normalize_detected_process_name(executable) or nil
+    local label = get_game_folder(name, title, false, "hooked")
+    if not label or label == "" or (not name and label == CONFIG.fallback_folder) then
+        label = title and title ~= "" and title or source_name
+    end
+    return label, name and name:lower() or nil
+end
+
+function CAPTURE_NOTICE.emit(key, title, message, accent)
+    -- Coalesce pending notices for a source so a stale warning cannot appear
+    -- after capture has already recovered (e.g. while a save popup is visible).
+    CAPTURE_NOTICE.clear_pending(key)
+    notify(title, message, accent, key)
+end
+
+function CAPTURE_NOTICE.observe(key, hooked, executable, title, source_name, now)
+    local previous = CAPTURE_NOTICE.sources[key]
+    if hooked then
+        local name = executable and executable:lower() ~= "unknown"
+                     and normalize_detected_process_name(executable) or nil
+        local identity = name and name:lower() or nil
+        if not previous or (identity and previous.identity and identity ~= previous.identity) then
+            local label, id = CAPTURE_NOTICE.label(executable, title, source_name)
+            CAPTURE_NOTICE.sources[key] = { label = label, identity = id }
+            CAPTURE_NOTICE.clear_pending(key)
+            if CONFIG.capture_active_notifications then
+                CAPTURE_NOTICE.emit(key, "Game Capture Active", label, WIN.COLOR_ACCENT)
+            end
+        else
+            previous.lost_since = nil
+            if identity and not previous.identity then
+                previous.label, previous.identity = CAPTURE_NOTICE.label(executable, title, source_name)
+            end
+        end
+    elseif hooked == false and previous then
+        previous.lost_since = previous.lost_since or now
+        if now - previous.lost_since >= CONFIG.capture_loss_delay * 1000 then
+            CAPTURE_NOTICE.sources[key] = nil
+            CAPTURE_NOTICE.clear_pending(key)
+            if CONFIG.capture_lost_notifications then
+                CAPTURE_NOTICE.emit(key, "Game Capture Lost", previous.label, WIN.COLOR_WARNING)
+            end
+        end
+    end
+end
+
+function CAPTURE_NOTICE.poll()
+    if CAPTURE_NOTICE.suspended then return end
+    local sources = obs.obs_enum_sources()
+    if not sources then return end
+    local seen = {}
+    local now = now_ms()
+    local ok, err = pcall(function()
+        for _, source in ipairs(sources) do
+            if obs.obs_source_get_id(source) == "game_capture" and obs.obs_source_active(source) then
+                local name = obs.obs_source_get_name(source) or "Game Capture"
+                local key = obs.obs_source_get_uuid and obs.obs_source_get_uuid(source) or name
+                seen[key] = true
+                local hooked, executable, title = CAPTURE_NOTICE.query(source)
+                CAPTURE_NOTICE.observe(key, hooked, executable, title, name, now)
+            end
+        end
+    end)
+    obs.source_list_release(sources)
+    if not ok then
+        dbg("Game capture notification check failed: " .. tostring(err))
+        return
+    end
+    -- Hiding/removing a source or switching away from its scene is intentional,
+    -- so forget it silently instead of claiming a game hook failure.
+    for key in pairs(CAPTURE_NOTICE.sources) do
+        if not seen[key] then
+            CAPTURE_NOTICE.sources[key] = nil
+            CAPTURE_NOTICE.clear_pending(key)
+        end
+    end
+    for i = #notification_queue, 1, -1 do
+        local key = notification_queue[i].capture_source
+        if key and not seen[key] then table.remove(notification_queue, i) end
+    end
+end
+
+function CAPTURE_NOTICE.configure()
+    local enabled = CAPTURE_NOTICE.loaded and not CAPTURE_NOTICE.suspended
+                    and (CONFIG.capture_active_notifications or CONFIG.capture_lost_notifications)
+                    and type(obs.calldata_bool) == "function" and type(obs.obs_source_active) == "function"
+    if enabled and not CAPTURE_NOTICE.running then
+        CAPTURE_NOTICE.running = true
+        obs.timer_add(CAPTURE_NOTICE.poll, 250)
+    elseif not enabled then
+        if CAPTURE_NOTICE.running then obs.timer_remove(CAPTURE_NOTICE.poll) end
+        CAPTURE_NOTICE.running = false
+        CAPTURE_NOTICE.reset()
+    end
 end
 
 -- TRUE if no other process holds the file open (Windows exclusive-open probe).
@@ -6372,7 +6531,14 @@ end
 
 local function on_event(event)
     local ok, err = pcall(function()
-        if event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
+        if event == obs.OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING
+           or event == obs.OBS_FRONTEND_EVENT_EXIT then
+            CAPTURE_NOTICE.suspended = true
+            CAPTURE_NOTICE.configure()
+        elseif event == obs.OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED then
+            CAPTURE_NOTICE.suspended = false
+            CAPTURE_NOTICE.configure()
+        elseif event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
             STATE.replay_save_requested_until = 0
             local now = os.time()
             local diff = now - STATE.last_save_time
@@ -6967,6 +7133,9 @@ local function read_config(settings)
     CONFIG.use_quiet_sound = obs.obs_data_get_bool(settings, "use_quiet_sound")
     CONFIG.single_notification = obs.obs_data_get_bool(settings, "single_notification")
     CONFIG.status_notifications = obs.obs_data_get_bool(settings, "status_notifications")
+    CONFIG.capture_active_notifications = obs.obs_data_get_bool(settings, "capture_active_notifications")
+    CONFIG.capture_lost_notifications = obs.obs_data_get_bool(settings, "capture_lost_notifications")
+    CONFIG.capture_loss_delay = math.max(0, math.min(5, obs.obs_data_get_double(settings, "capture_loss_delay")))
     CONFIG.notification_sound = obs.obs_data_get_string(settings, "notification_sound")
     -- One-time migration: fold the old "Use Quiet Sound" checkbox into the sound dropdown.
     if CONFIG.use_quiet_sound and (CONFIG.notification_sound == "" or CONFIG.notification_sound == "default") then
@@ -7280,6 +7449,11 @@ function script_properties()
     obs.obs_properties_add_bool(notify_group, "play_sound", "🔊  Play notification sound (works in Fullscreen too)")
     obs.obs_properties_add_bool(notify_group, "single_notification", "Single notification (show only \"Saving...\")")
     obs.obs_properties_add_bool(notify_group, "status_notifications", "📡  Show replay buffer and recording status")
+    obs.obs_properties_add_bool(notify_group, "capture_active_notifications", "🎮  Notify when game capture is active")
+    obs.obs_properties_add_bool(notify_group, "capture_lost_notifications", "⚠️  Notify when game capture is lost")
+    obs.obs_properties_add_float_slider(notify_group, "capture_loss_delay", "Capture loss delay (seconds)", 0.0, 5.0, 0.5)
+    obs.obs_properties_add_text(notify_group, "capture_notifications_help",
+        "OBS 30+: monitors active Game Capture sources only. Does not start or stop the replay buffer. Brief interruptions shorter than the delay are ignored.", obs.OBS_TEXT_INFO)
     
     local p_scale = obs.obs_properties_add_float_slider(notify_group, "notification_scale", "📏  Scale %", 100.0, 300.0, 10.0)
     
@@ -7409,6 +7583,9 @@ function script_defaults(settings)
     obs.obs_data_set_default_bool(settings, "use_quiet_sound", false)
     obs.obs_data_set_default_bool(settings, "single_notification", false)
     obs.obs_data_set_default_bool(settings, "status_notifications", false)
+    obs.obs_data_set_default_bool(settings, "capture_active_notifications", false)
+    obs.obs_data_set_default_bool(settings, "capture_lost_notifications", false)
+    obs.obs_data_set_default_double(settings, "capture_loss_delay", 1.0)
     obs.obs_data_set_default_string(settings, "notification_sound", "default")
     obs.obs_data_set_default_double(settings, "notification_duration", 3.0)
     obs.obs_data_set_default_bool(settings, "enable_thumbnails", false)
@@ -7438,6 +7615,7 @@ function script_update(settings)
     evaluate_rbp_mode()
     
     load_custom_names(settings)
+    CAPTURE_NOTICE.configure()
 
     local exact_count = 0
     for _ in pairs(CUSTOM_NAMES_EXACT) do exact_count = exact_count + 1 end
@@ -7542,6 +7720,9 @@ function script_load(settings)
     -- This is the ONLY place that calls show_notification() / play_notification_sound().
     -- All notify() calls from any thread are safe because they only push to the queue.
     obs.timer_add(process_notification_queue, 50)
+    CAPTURE_NOTICE.loaded = true
+    CAPTURE_NOTICE.suspended = false
+    CAPTURE_NOTICE.configure()
 
     -- Register Smart Save Replay hotkey
     smart_save_hotkey_id = obs.obs_hotkey_register_frontend(
@@ -7679,6 +7860,8 @@ function script_save(settings)
 end
 
 function script_unload()
+    CAPTURE_NOTICE.loaded = false
+    CAPTURE_NOTICE.configure()
     obs.timer_remove(check_split_files)
     obs.timer_remove(notification_timer_callback)
     obs.timer_remove(process_notification_queue)   -- Stop notification queue processor
