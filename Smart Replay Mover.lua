@@ -5324,7 +5324,7 @@ function CAPTURE_NOTICE.poll()
     local sources = obs.obs_enum_sources()
     if not sources then return end
     local seen = {}
-    local now = now_ms()
+    local now = obs.os_gettime_ns() / 1000000
     local ok, err = pcall(function()
         for _, source in ipairs(sources) do
             if obs.obs_source_get_id(source) == "game_capture" and obs.obs_source_active(source) then
