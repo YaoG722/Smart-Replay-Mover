@@ -4215,6 +4215,7 @@ end
 -- ============================================================================
 
 local notification_queue = {}
+local capture_notice_work -- Non-nil only while capture events/deadlines need servicing.
 
 -- Thread-safe: safe to call from hotkey thread, UI thread, or graphics thread.
 -- Does NO Win32/GDI work — only inserts into a Lua table.
@@ -4298,6 +4299,13 @@ local function process_notification_queue()
     -- pending flags hold a deadline: after it the newest known file is opened anyway.
     -- (now_ms is declared further down, hence os_gettime_ns.)
     local now = obs.os_gettime_ns() / 1000000
+    if capture_notice_work then
+        local ok, err = pcall(capture_notice_work, now)
+        if not ok then
+            capture_notice_work = nil
+            log("Game capture notification check failed: " .. tostring(err))
+        end
+    end
     if STATE.open_last_replay_pending and (now >= STATE.open_last_replay_pending
                                            or not replay_still_moving(STATE.last_replay_seq, now)) then
         STATE.open_last_replay_pending = false
@@ -5235,10 +5243,10 @@ end
 
 -- ============================================================================
 -- GAME CAPTURE NOTIFICATIONS (OBS 30+)
--- ============================================================================
--- Query only active Game Capture sources; a successful procedure call is not
--- itself proof of a hook. No game/foreground scan, texture read or buffer control.
-local CAPTURE_NOTICE = { sources = {}, loaded = false, running = false, suspended = false }
+-- Native source signals wake the existing notification dispatcher. No permanent
+-- capture timer, no per-frame source traversal, no graphics work in a signal.
+local CAPTURE_NOTICE = { sources = {}, loaded = false, running = false, suspended = false,
+                         dirty = false, due = 0, retired = {}, ready = false }
 
 function CAPTURE_NOTICE.clear_pending(key)
     for i = #notification_queue, 1, -1 do
@@ -5247,13 +5255,16 @@ function CAPTURE_NOTICE.clear_pending(key)
     end
 end
 
-function CAPTURE_NOTICE.reset()
-    CAPTURE_NOTICE.sources = {}
-    CAPTURE_NOTICE.clear_pending()
+function CAPTURE_NOTICE.wake()
+    if not CAPTURE_NOTICE.running or not CAPTURE_NOTICE.ready then return end
+    CAPTURE_NOTICE.due = 0
+    capture_notice_work = CAPTURE_NOTICE.pump
 end
 
--- A nil result means that the procedure is unavailable or failed, not that
--- capture was lost. Always release calldata even when a binding throws.
+function CAPTURE_NOTICE.key(source)
+    return obs.obs_source_get_uuid(source)
+end
+
 function CAPTURE_NOTICE.query(source)
     local handler = obs.obs_source_get_proc_handler(source)
     if not handler then return nil end
@@ -5261,10 +5272,8 @@ function CAPTURE_NOTICE.query(source)
     if not cd then return nil end
     local ok, hooked, executable, title = pcall(function()
         if not obs.proc_handler_call(handler, "get_hooked", cd) then return nil end
-        local active = obs.calldata_bool(cd, "hooked")
-        if active ~= true then return false end
-        return obs.obs_source_get_width(source) > 0 and obs.obs_source_get_height(source) > 0,
-               obs.calldata_string(cd, "executable"), obs.calldata_string(cd, "title")
+        return obs.calldata_bool(cd, "hooked"), obs.calldata_string(cd, "executable"),
+               obs.calldata_string(cd, "title")
     end)
     obs.calldata_destroy(cd)
     if ok then return hooked, executable, title end
@@ -5282,90 +5291,227 @@ function CAPTURE_NOTICE.label(executable, title, source_name)
 end
 
 function CAPTURE_NOTICE.emit(key, title, message, accent)
-    -- Coalesce pending notices for a source so a stale warning cannot appear
-    -- after capture has already recovered (e.g. while a save popup is visible).
     CAPTURE_NOTICE.clear_pending(key)
     notify(title, message, accent, key)
 end
 
-function CAPTURE_NOTICE.observe(key, hooked, executable, title, source_name, now)
-    local previous = CAPTURE_NOTICE.sources[key]
-    if hooked then
-        local name = executable and executable:lower() ~= "unknown"
-                     and normalize_detected_process_name(executable) or nil
-        local identity = name and name:lower() or nil
+function CAPTURE_NOTICE.observe(entry, hooked, executable, title, now)
+    local previous = entry.current
+    if hooked == true then
+        local label, identity = CAPTURE_NOTICE.label(executable, title, obs.obs_source_get_name(entry.source) or "Game Capture")
+        entry.lost_since = nil
         if not previous or (identity and previous.identity and identity ~= previous.identity) then
-            local label, id = CAPTURE_NOTICE.label(executable, title, source_name)
-            CAPTURE_NOTICE.sources[key] = { label = label, identity = id }
-            CAPTURE_NOTICE.clear_pending(key)
+            CAPTURE_NOTICE.clear_pending(entry.key)
             if CONFIG.capture_active_notifications then
-                CAPTURE_NOTICE.emit(key, "Game Capture Active", label, WIN.COLOR_ACCENT)
-            end
-        else
-            previous.lost_since = nil
-            if identity and not previous.identity then
-                previous.label, previous.identity = CAPTURE_NOTICE.label(executable, title, source_name)
+                CAPTURE_NOTICE.emit(entry.key, "Game Capture Active", label, WIN.COLOR_ACCENT)
             end
         end
+        entry.current = { label = label, identity = identity }
     elseif hooked == false and previous then
-        previous.lost_since = previous.lost_since or now
-        if now - previous.lost_since >= CONFIG.capture_loss_delay * 1000 then
-            CAPTURE_NOTICE.sources[key] = nil
-            CAPTURE_NOTICE.clear_pending(key)
-            if CONFIG.capture_lost_notifications then
-                CAPTURE_NOTICE.emit(key, "Game Capture Lost", previous.label, WIN.COLOR_WARNING)
-            end
-        end
+        entry.lost_since = entry.lost_since or now
+    elseif hooked == false or hooked == nil then
+        -- Unknown is not a lost hook; never turn a failed query into a warning.
+        entry.lost_since = nil
     end
 end
 
-function CAPTURE_NOTICE.poll()
-    if CAPTURE_NOTICE.suspended then return end
+function CAPTURE_NOTICE.detach(key)
+    local entry = CAPTURE_NOTICE.sources[key]
+    if not entry then return end
+    CAPTURE_NOTICE.sources[key] = nil
+    entry.live = false
+    obs.signal_handler_disconnect(entry.handler, "hooked", entry.hook)
+    obs.signal_handler_disconnect(entry.handler, "unhooked", entry.unhook)
+    if entry.waiting then
+        -- Keep the native handler alive until the deferred connect has run.
+        CAPTURE_NOTICE.retired[entry] = true
+    else
+        obs.obs_source_release(entry.source)
+    end
+    CAPTURE_NOTICE.clear_pending(key)
+end
+
+function CAPTURE_NOTICE.attach(source, key, now)
+    local ref = obs.obs_source_get_ref(source)
+    if not ref then return end
+    local handler = obs.obs_source_get_signal_handler(ref)
+    if not handler then obs.obs_source_release(ref); return end
+    local entry = { key = key, source = ref, handler = handler, live = true, waiting = true }
+    -- Both Lua signal connections and timer registration use OBS's FIFO deferred
+    -- queue. A one-shot timer registered after the connections is our sync barrier.
+    entry.hook = function(cd)
+        if not entry.live or not CAPTURE_NOTICE.running then return end
+        entry.event = true
+        entry.executable = obs.calldata_string(cd, "executable")
+        entry.title = obs.calldata_string(cd, "title")
+        entry.lost_since = nil
+        CAPTURE_NOTICE.wake()
+    end
+    entry.unhook = function()
+        if not entry.live or not CAPTURE_NOTICE.running then return end
+        entry.event = false
+        entry.lost_since = entry.lost_since or obs.os_gettime_ns() / 1000000
+        CAPTURE_NOTICE.wake()
+    end
+    CAPTURE_NOTICE.sources[key] = entry
+    obs.signal_handler_connect(handler, "hooked", entry.hook)
+    obs.signal_handler_connect(handler, "unhooked", entry.unhook)
+    entry.ready = function()
+        obs.timer_remove(entry.ready)
+        entry.waiting = false
+        if entry.live and CAPTURE_NOTICE.running then
+            entry.bootstrap = true
+            CAPTURE_NOTICE.wake()
+        else
+            CAPTURE_NOTICE.retired[entry] = nil
+            obs.obs_source_release(entry.source)
+        end
+    end
+    obs.timer_add(entry.ready, 1)
+end
+
+function CAPTURE_NOTICE.lifecycle(cd)
+    if not CAPTURE_NOTICE.running then return end
+    local source = obs.calldata_source(cd, "source")
+    if not source or obs.obs_source_get_id(source) ~= "game_capture" then return end
+    local key = CAPTURE_NOTICE.key(source)
+    local entry = key and CAPTURE_NOTICE.sources[key]
+    if entry and (not obs.obs_source_active(source) or obs.obs_source_removed(source)) then
+        entry.inactive = true
+    end
+    CAPTURE_NOTICE.dirty = true
+    CAPTURE_NOTICE.wake()
+end
+
+function CAPTURE_NOTICE.reconcile(now)
     local sources = obs.obs_enum_sources()
     if not sources then return end
     local seen = {}
-    local now = obs.os_gettime_ns() / 1000000
     local ok, err = pcall(function()
-        for _, source in ipairs(sources) do
-            if obs.obs_source_get_id(source) == "game_capture" and obs.obs_source_active(source) then
-                local name = obs.obs_source_get_name(source) or "Game Capture"
-                local key = obs.obs_source_get_uuid and obs.obs_source_get_uuid(source) or name
+    for _, source in ipairs(sources) do
+        if obs.obs_source_get_id(source) == "game_capture" and obs.obs_source_active(source)
+           and not obs.obs_source_removed(source) then
+            local key = CAPTURE_NOTICE.key(source)
+            if key and key ~= "" then
                 seen[key] = true
-                local hooked, executable, title = CAPTURE_NOTICE.query(source)
-                CAPTURE_NOTICE.observe(key, hooked, executable, title, name, now)
+                local entry = CAPTURE_NOTICE.sources[key]
+                if entry and entry.inactive then CAPTURE_NOTICE.detach(key); entry = nil end
+                if not entry then CAPTURE_NOTICE.attach(source, key, now) end
             end
         end
+    end
     end)
     obs.source_list_release(sources)
-    if not ok then
-        dbg("Game capture notification check failed: " .. tostring(err))
-        return
-    end
-    -- Hiding/removing a source or switching away from its scene is intentional,
-    -- so forget it silently instead of claiming a game hook failure.
+    if not ok then error(err) end
     for key in pairs(CAPTURE_NOTICE.sources) do
-        if not seen[key] then
-            CAPTURE_NOTICE.sources[key] = nil
-            CAPTURE_NOTICE.clear_pending(key)
+        if not seen[key] then CAPTURE_NOTICE.detach(key) end
+    end
+end
+
+function CAPTURE_NOTICE.pump(now)
+    if not CAPTURE_NOTICE.running then capture_notice_work = nil; return end
+    if now < CAPTURE_NOTICE.due then return end
+    if CAPTURE_NOTICE.dirty then
+        CAPTURE_NOTICE.dirty = false
+        CAPTURE_NOTICE.reconcile(now)
+    end
+    local due = math.huge
+    for key, entry in pairs(CAPTURE_NOTICE.sources) do
+        if not obs.obs_source_active(entry.source) or obs.obs_source_removed(entry.source) then
+            CAPTURE_NOTICE.detach(key)
+        else
+            if entry.event ~= nil then
+                local event = entry.event
+                entry.event = nil
+                CAPTURE_NOTICE.observe(entry, event, entry.executable, entry.title, now)
+                entry.executable, entry.title = nil, nil
+            end
+            if entry.bootstrap then
+                entry.bootstrap = nil
+                local hooked, exe, title = CAPTURE_NOTICE.query(entry.source)
+                CAPTURE_NOTICE.observe(entry, hooked, exe, title, now)
+            end
+            if entry.current and entry.lost_since then
+                local deadline = entry.lost_since + CONFIG.capture_loss_delay * 1000
+                if now >= deadline then
+                    local hooked, exe, title = CAPTURE_NOTICE.query(entry.source)
+                    if hooked == false then
+                        local previous = entry.current
+                        entry.current, entry.lost_since = nil, nil
+                        CAPTURE_NOTICE.clear_pending(key)
+                        if CONFIG.capture_lost_notifications then
+                            CAPTURE_NOTICE.emit(key, "Game Capture Lost", previous.label, WIN.COLOR_WARNING)
+                        end
+                    else
+                        CAPTURE_NOTICE.observe(entry, hooked, exe, title, now)
+                    end
+                else
+                    due = math.min(due, deadline)
+                end
+            end
         end
     end
-    for i = #notification_queue, 1, -1 do
-        local key = notification_queue[i].capture_source
-        if key and not seen[key] then table.remove(notification_queue, i) end
-    end
+    CAPTURE_NOTICE.due = due
+    if due == math.huge then capture_notice_work = nil end
+end
+
+function CAPTURE_NOTICE.start()
+    obs.timer_remove(CAPTURE_NOTICE.start)
+    if not CAPTURE_NOTICE.running then return end
+    CAPTURE_NOTICE.ready = true
+    CAPTURE_NOTICE.dirty = true
+    CAPTURE_NOTICE.wake()
 end
 
 function CAPTURE_NOTICE.configure()
     local enabled = CAPTURE_NOTICE.loaded and not CAPTURE_NOTICE.suspended
                     and (CONFIG.capture_active_notifications or CONFIG.capture_lost_notifications)
-                    and type(obs.calldata_bool) == "function" and type(obs.obs_source_active) == "function"
+                    and (CONFIG.show_notifications or CONFIG.play_sound)
+                    and type(obs.calldata_source) == "function" and type(obs.calldata_bool) == "function"
+                    and type(obs.obs_source_get_uuid) == "function" and type(obs.obs_source_get_ref) == "function"
+                    and type(obs.obs_source_removed) == "function" and type(obs.obs_get_signal_handler) == "function"
+                    and type(obs.os_gettime_ns) == "function"
     if enabled and not CAPTURE_NOTICE.running then
+        CAPTURE_NOTICE.global = obs.obs_get_signal_handler()
+        if not CAPTURE_NOTICE.global then return end
         CAPTURE_NOTICE.running = true
-        obs.timer_add(CAPTURE_NOTICE.poll, 250)
+        for _, signal in ipairs({"source_activate", "source_deactivate", "source_remove"}) do
+            obs.signal_handler_connect(CAPTURE_NOTICE.global, signal, CAPTURE_NOTICE.lifecycle)
+        end
+        CAPTURE_NOTICE.ready = false
+        obs.timer_add(CAPTURE_NOTICE.start, 1)
     elseif not enabled then
-        if CAPTURE_NOTICE.running then obs.timer_remove(CAPTURE_NOTICE.poll) end
-        CAPTURE_NOTICE.running = false
-        CAPTURE_NOTICE.reset()
+        if CAPTURE_NOTICE.running then
+            CAPTURE_NOTICE.running = false
+            CAPTURE_NOTICE.ready = false
+            obs.timer_remove(CAPTURE_NOTICE.start)
+            for _, signal in ipairs({"source_activate", "source_deactivate", "source_remove"}) do
+                obs.signal_handler_disconnect(CAPTURE_NOTICE.global, signal, CAPTURE_NOTICE.lifecycle)
+            end
+        end
+        for key in pairs(CAPTURE_NOTICE.sources) do CAPTURE_NOTICE.detach(key) end
+        if not CAPTURE_NOTICE.loaded then
+            -- OBS removes Lua callbacks before script_unload, so finish cleanup here.
+            for entry in pairs(CAPTURE_NOTICE.retired) do
+                obs.timer_remove(entry.ready)
+                obs.obs_source_release(entry.source)
+                CAPTURE_NOTICE.retired[entry] = nil
+            end
+        end
+        CAPTURE_NOTICE.global = nil
+        CAPTURE_NOTICE.dirty = false
+        capture_notice_work = nil
+        CAPTURE_NOTICE.clear_pending()
+    else
+        -- Settings may change while a loss is pending. Drop disabled notices.
+        for i = #notification_queue, 1, -1 do
+            local n = notification_queue[i]
+            if n.capture_source and ((n.title == "Game Capture Active" and not CONFIG.capture_active_notifications)
+                or (n.title == "Game Capture Lost" and not CONFIG.capture_lost_notifications)) then
+                table.remove(notification_queue, i)
+            end
+        end
+        CAPTURE_NOTICE.wake()
     end
 end
 
